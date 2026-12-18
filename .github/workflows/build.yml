@@ -1,0 +1,22 @@
+name: Build PLUM OS ISO
+on: [push]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OS Tools
+        run: sudo apt-get update && sudo apt-get install -y nasm gcc binutils grub-pc-bin grub-common xorriso mtools
+      - name: Compile Kernel & Make ISO
+        run: |
+          mkdir -p iso/boot/grub
+          nasm -f elf32 boot.asm -o boot.o
+          gcc -m32 -ffreestanding -c kernel.c -o kernel.o
+          ld -m elf_i386 -T linker.ld -o iso/boot/plum.bin boot.o kernel.o
+          grub-mkrescue -o PLUM-OS.iso iso
+      - name: Upload PLUM-OS.iso
+        uses: actions/upload-artifact@v4
+        with:
+          name: PLUM-OS-ISO
+          path: PLUM-OS.iso
