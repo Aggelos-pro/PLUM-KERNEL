@@ -12,6 +12,8 @@ struct multiboot_info {
 
 uint32_t* screen;
 uint32_t pitch;
+uint32_t backbuffer[1024 * 768]; /* Κρυφή μνήμη για μηδέν τρεμόπαιγμα */
+
 int mouse_x = 512, mouse_y = 384;
 uint8_t mouse_btn = 0;
 
@@ -25,7 +27,16 @@ static inline void outb(uint16_t port, uint8_t val) {
 }
 
 void put_pixel(int x, int y, uint32_t color) {
-    if (x >= 0 && x < 1024 && y >= 0 && y < 768) screen[y * (pitch / 4) + x] = color;
+    if (x >= 0 && x < 1024 && y >= 0 && y < 768) backbuffer[y * 1024 + x] = color;
+}
+
+void swap_buffers() {
+    uint32_t stride = pitch / 4;
+    for (int y = 0; y < 768; y++) {
+        uint32_t* dst = &screen[y * stride];
+        uint32_t* src = &backbuffer[y * 1024];
+        for (int x = 0; x < 1024; x++) dst[x] = src[x];
+    }
 }
 
 void draw_rect(int x, int y, int w, int h, uint32_t color) {
@@ -33,7 +44,6 @@ void draw_rect(int x, int y, int w, int h, uint32_t color) {
         for (int j = x; j < x + w; j++) put_pixel(j, i, color);
 }
 
-/* Γραμματοσειρά 8x8: Space(0), A-Z(1-26), 0-9(27-36), +(37), -(38), =(39), :(40) */
 const uint8_t font8x8[41][8] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
     {0x18,0x3C,0x66,0x7E,0x66,0x66,0x66,0x00},{0x7C,0x66,0x66,0x7C,0x66,0x66,0x7C,0x00},
@@ -76,13 +86,12 @@ void draw_text(int x, int y, const char* str, uint32_t color, int scale) {
 }
 
 void draw_num(int x, int y, int num, uint32_t color, int scale) {
-    char buf[16];
+    char buf[16], out[16];
     int i = 0, neg = 0;
     if (num == 0) { draw_text(x, y, "0", color, scale); return; }
     if (num < 0) { neg = 1; num = -num; }
     while (num > 0 && i < 14) { buf[i++] = (num % 10) + '0'; num /= 10; }
     if (neg) buf[i++] = '-';
-    char out[16];
     for (int j = 0; j < i; j++) out[j] = buf[i - 1 - j];
     out[i] = '\0';
     draw_text(x, y, out, color, scale);
@@ -111,7 +120,6 @@ void mouse_init() {
     mouse_wait(0); inb(0x60);
 }
 
-/* Μετατροπή πλήκτρων πληκτρολογίου (Scancodes) σε γράμματα */
 char scancode_to_char(uint8_t sc) {
     const char map[] = {
         0, 27, '1','2','3','4','5','6','7','8','9','0','-','=', '\b',
@@ -119,8 +127,7 @@ char scancode_to_char(uint8_t sc) {
         0, 'A','S','D','F','G','H','J','K','L',';','\'','`', 0,
         '\\','Z','X','C','V','B','N','M',',','.','/', 0, '*', 0, ' '
     };
-    if (sc < sizeof(map)) return map[sc];
-    return 0;
+    return (sc < sizeof(map)) ? map[sc] : 0;
 }
 
 int str_eq(const char* a, const char* b) {
@@ -128,44 +135,34 @@ int str_eq(const char* a, const char* b) {
     while (a[i] && b[i]) { if (a[i] != b[i]) return 0; i++; }
     return a[i] == b[i];
 }
-int active_app = 1;
-int start_open = 0;
-int pc_folder = 0; /* 0=Root(C:), 1=Windows, 2=System32 */
 
+int active_app = 1, start_open = 0, pc_folder = 0;
 char note_buf[64] = "PLUM OS 3.0 NOTES";
 int note_len = 17;
-
-char term_cmd[32] = "";
-int term_len = 0;
-char term_reply[48] = "TYPE HELP OR VER OR REBOOT";
-
-int calc_val = 0, calc_prev = 0;
+char term_cmd[32] = "", term_reply[48] = "TYPE HELP OR VER OR REBOOT";
+int term_len = 0, calc_val = 0, calc_prev = 0;
 char calc_op = 0;
 
+void set_reply(const char* s) {
+    int i = 0;
+    while (s[i] && i < 46) { term_reply[i] = s[i]; i++; }
+    term_reply[i] = '\0';
+}
+
 void run_terminal_cmd() {
-    if (str_eq(term_cmd, "HELP")) {
-        const char* r = "CMDS: HELP VER CLEAR REBOOT";
-        for (int i = 0; i < 28; i++) term_reply[i] = r[i];
-    } else if (str_eq(term_cmd, "VER")) {
-        const char* r = "PLUM OS KERNEL V3.0 PRO";
-        for (int i = 0; i < 24; i++) term_reply[i] = r[i];
-    } else if (str_eq(term_cmd, "CLEAR")) {
-        term_reply[0] = '\0';
-    } else if (str_eq(term_cmd, "REBOOT")) {
-        outb(0x64, 0xFE); /* Επανεκκίνηση CPU */
-    } else {
-        const char* r = "UNKNOWN COMMAND";
-        for (int i = 0; i < 16; i++) term_reply[i] = r[i];
-    }
-    term_len = 0;
-    term_cmd[0] = '\0';
+    if (str_eq(term_cmd, "HELP")) set_reply("CMDS: HELP VER CLEAR REBOOT");
+    else if (str_eq(term_cmd, "VER")) set_reply("PLUM OS KERNEL V3.1 PRO");
+    else if (str_eq(term_cmd, "CLEAR")) set_reply("");
+    else if (str_eq(term_cmd, "REBOOT")) outb(0x64, 0xFE);
+    else set_reply("UNKNOWN COMMAND");
+    term_len = 0; term_cmd[0] = '\0';
 }
 
 void handle_key(char c) {
-    if (active_app == 2) { /* Σημειώσεις */
+    if (active_app == 2) {
         if (c == '\b' && note_len > 0) note_buf[--note_len] = '\0';
         else if (c >= ' ' && note_len < 55) { note_buf[note_len++] = c; note_buf[note_len] = '\0'; }
-    } else if (active_app == 4) { /* Terminal */
+    } else if (active_app == 4) {
         if (c == '\n') run_terminal_cmd();
         else if (c == '\b' && term_len > 0) term_cmd[--term_len] = '\0';
         else if (c >= ' ' && term_len < 28) { term_cmd[term_len++] = c; term_cmd[term_len] = '\0'; }
@@ -173,18 +170,16 @@ void handle_key(char c) {
 }
 void draw_active_window() {
     if (active_app == 0) return;
-    /* Σκιά, λευκό παράθυρο, μωβ μπάρα τίτλου & κόκκινο Χ */
     draw_rect(224, 134, 580, 440, 0x0012081C);
     draw_rect(220, 130, 580, 440, 0x00F5F0F8);
     draw_rect(220, 130, 580, 34, 0x005C1A54);
     draw_rect(772, 137, 20, 20, 0x00E81123);
     draw_text(778, 141, "X", 0x00FFFFFF, 2);
 
-    if (active_app == 1) { /* THIS PC & SYSTEM32 */
+    if (active_app == 1) {
         draw_text(235, 140, "THIS PC - FILE EXPLORER", 0x00FFFFFF, 2);
         draw_rect(235, 175, 90, 26, 0x007A206F);
         draw_text(248, 182, "BACK", 0x00FFFFFF, 2);
-
         if (pc_folder == 0) {
             draw_text(235, 220, "DEVICES AND DRIVES:", 0x002B0B3F, 2);
             draw_rect(235, 255, 250, 70, 0x00FFFFFF);
@@ -202,11 +197,11 @@ void draw_active_window() {
             draw_text(235, 300, "KERNEL32.DLL - MEMORY CORE", 0x002B0B3F, 2);
             draw_text(235, 335, "PLUMGUI.SYS  - WIN11 SHELL", 0x002B0B3F, 2);
         }
-    } else if (active_app == 2) { /* NOTEPAD */
+    } else if (active_app == 2) {
         draw_text(235, 140, "PLUM NOTEPAD - TYPE NOW", 0x00FFFFFF, 2);
         draw_rect(235, 180, 550, 370, 0x00FFFFFF);
         draw_text(250, 200, note_buf, 0x00140F1C, 2);
-    } else if (active_app == 3) { /* CALCULATOR */
+    } else if (active_app == 3) {
         draw_text(235, 140, "PLUM CALCULATOR", 0x00FFFFFF, 2);
         draw_rect(240, 180, 300, 50, 0x0023192D);
         draw_num(255, 196, calc_val, 0x0038EF7D, 2);
@@ -218,29 +213,29 @@ void draw_active_window() {
                 draw_text(bx + 26, by + 20, labels[r][c], (c == 3) ? 0x00FFFFFF : 0x00000000, 2);
             }
         }
-    } else if (active_app == 4) { /* TERMINAL */
+    } else if (active_app == 4) {
         draw_text(235, 140, "PLUM OS TERMINAL", 0x00FFFFFF, 2);
         draw_rect(230, 175, 560, 385, 0x000D0D12);
-        draw_text(245, 195, "PLUM KERNEL SHELL V3.0", 0x0038EF7D, 2);
+        draw_text(245, 195, "PLUM KERNEL SHELL V3.1", 0x0038EF7D, 2);
         draw_text(245, 235, term_reply, 0x00E0AAFF, 2);
         draw_text(245, 285, "PLUM:", 0x0038EF7D, 2);
         draw_text(345, 285, term_cmd, 0x00FFFFFF, 2);
     }
 }
+
 void kernel_main(struct multiboot_info* mbi) {
     screen = (uint32_t*)(uint32_t)mbi->framebuffer_addr;
     pitch = mbi->framebuffer_pitch;
     mouse_init();
 
-    int prev_click = 0;
+    int prev_click = 0, needs_redraw = 1;
     uint8_t cycle = 0, m_bytes[3];
 
     while (1) {
-        /* 1. Έλεγχος Hardware (Ποντίκι & Πληκτρολόγιο PS/2) */
         uint8_t status = inb(0x64);
         if (status & 1) {
             uint8_t data = inb(0x60);
-            if (status & 0x20) { /* Δεδομένα Ποντικιού */
+            if (status & 0x20) {
                 if (cycle == 0 && (data & 0x08)) { m_bytes[0] = data; cycle = 1; }
                 else if (cycle == 1) { m_bytes[1] = data; cycle = 2; }
                 else if (cycle == 2) {
@@ -250,26 +245,27 @@ void kernel_main(struct multiboot_info* mbi) {
                     mouse_y -= (int8_t)m_bytes[2];
                     if (mouse_x < 0) mouse_x = 0; if (mouse_x > 1010) mouse_x = 1010;
                     if (mouse_y < 0) mouse_y = 0; if (mouse_y > 750) mouse_y = 750;
+                    needs_redraw = 1;
                 }
-            } else { /* Δεδομένα Πληκτρολογίου */
+            } else {
                 if (!(data & 0x80)) {
                     char ch = scancode_to_char(data);
-                    if (ch) handle_key(ch);
+                    if (ch) { handle_key(ch); needs_redraw = 1; }
                 }
             }
         }
 
-        /* 2. Επεξεργασία Κλικ Ποντικιού */
         int click = (mouse_btn & 1) && !prev_click;
         prev_click = (mouse_btn & 1);
         if (click) {
+            needs_redraw = 1;
             if (mouse_x >= 12 && mouse_x <= 48 && mouse_y >= 726 && mouse_y <= 762) start_open = !start_open;
             else if (start_open && mouse_x >= 12 && mouse_x <= 252 && mouse_y >= 460 && mouse_y <= 715) {
                 if (mouse_y < 545) { active_app = 1; pc_folder = 0; }
                 else if (mouse_y < 585) active_app = 2;
                 else if (mouse_y < 625) active_app = 3;
                 else if (mouse_y < 665) active_app = 4;
-                else active_app = 5; /* Shut Down */
+                else active_app = 5;
                 start_open = 0;
             } else if (active_app > 0 && mouse_x >= 772 && mouse_x <= 792 && mouse_y >= 137 && mouse_y <= 157) {
                 active_app = 0;
@@ -294,39 +290,41 @@ void kernel_main(struct multiboot_info* mbi) {
             }
         }
 
-        /* 3. Οθόνη Τερματισμού (Shut Down) */
-        if (active_app == 5) {
-            draw_rect(0, 0, 1024, 768, 0x00090312);
-            draw_text(330, 360, "PLUM OS SHUT DOWN", 0x00E0AAFF, 2);
-            while (1) { __asm__("hlt"); }
+        if (needs_redraw) {
+            if (active_app == 5) {
+                draw_rect(0, 0, 1024, 768, 0x00090312);
+                draw_text(330, 360, "PLUM OS SHUT DOWN", 0x00E0AAFF, 2);
+                swap_buffers();
+                while (1) { __asm__("hlt"); }
+            }
+
+            draw_rect(0, 0, 1024, 768, 0x002B0B3F);
+            draw_rect(35, 30, 44, 44, 0x004CC9F0); draw_text(22, 80, "THIS PC", 0x00FFFFFF, 1);
+            draw_rect(35, 110, 44, 44, 0x00F72585); draw_text(26, 160, "NOTES", 0x00FFFFFF, 1);
+            draw_rect(35, 190, 44, 44, 0x0038EF7D); draw_text(30, 240, "CALC", 0x00FFFFFF, 1);
+            draw_rect(35, 270, 44, 44, 0x00140F1C); draw_text(18, 320, "TERMINAL", 0x00FFFFFF, 1);
+
+            draw_active_window();
+
+            if (start_open) {
+                draw_rect(12, 460, 240, 255, 0x001E1628);
+                draw_text(28, 480, "PLUM OS V3.1", 0x00E0AAFF, 2);
+                draw_text(28, 520, "THIS PC", 0x00FFFFFF, 2);
+                draw_text(28, 560, "NOTEPAD", 0x00FFFFFF, 2);
+                draw_text(28, 600, "CALCULATOR", 0x00FFFFFF, 2);
+                draw_text(28, 640, "TERMINAL", 0x00FFFFFF, 2);
+                draw_text(28, 680, "SHUT DOWN", 0x00FF758F, 2);
+            }
+
+            draw_rect(0, 720, 1024, 48, 0x00140F1C);
+            draw_rect(12, 726, 36, 36, 0x007A206F);
+            draw_text(23, 736, "P", 0x00FFFFFF, 2);
+            draw_rect(60, 728, 32, 32, 0x004CC9F0);
+            draw_rect(102, 728, 32, 32, 0x00F72585);
+
+            draw_cursor(mouse_x, mouse_y);
+            swap_buffers();
+            needs_redraw = 0;
         }
-
-        /* 4. Σχεδίαση Επιφάνειας Εργασίας & Taskbar */
-        draw_rect(0, 0, 1024, 768, 0x002B0B3F);
-        draw_rect(35, 30, 44, 44, 0x004CC9F0); draw_text(22, 80, "THIS PC", 0x00FFFFFF, 1);
-        draw_rect(35, 110, 44, 44, 0x00F72585); draw_text(26, 160, "NOTES", 0x00FFFFFF, 1);
-        draw_rect(35, 190, 44, 44, 0x0038EF7D); draw_text(30, 240, "CALC", 0x00FFFFFF, 1);
-        draw_rect(35, 270, 44, 44, 0x00140F1C); draw_text(18, 320, "TERMINAL", 0x00FFFFFF, 1);
-
-        draw_active_window();
-
-        if (start_open) {
-            draw_rect(12, 460, 240, 255, 0x001E1628);
-            draw_text(28, 480, "PLUM OS V3.0", 0x00E0AAFF, 2);
-            draw_text(28, 520, "THIS PC", 0x00FFFFFF, 2);
-            draw_text(28, 560, "NOTEPAD", 0x00FFFFFF, 2);
-            draw_text(28, 600, "CALCULATOR", 0x00FFFFFF, 2);
-            draw_text(28, 640, "TERMINAL", 0x00FFFFFF, 2);
-            draw_text(28, 680, "SHUT DOWN", 0x00FF758F, 2);
-        }
-
-        draw_rect(0, 720, 1024, 48, 0x00140F1C);
-        draw_rect(12, 726, 36, 36, 0x007A206F);
-        draw_text(23, 736, "P", 0x00FFFFFF, 2);
-        draw_rect(60, 728, 32, 32, 0x004CC9F0);
-        draw_rect(102, 728, 32, 32, 0x00F72585);
-
-        draw_cursor(mouse_x, mouse_y);
-        for (volatile int d = 0; d < 180000; d++);
     }
 }
